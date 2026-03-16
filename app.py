@@ -637,51 +637,111 @@ def template_download(template_name: str, label: str = "⬇️ Download Template
     )
 
 # ================================================================
-# FUZZY MATCH UTILITIES
+# FUZZY MATCH UTILITIES (optimised)
 # ================================================================
 
 def edit_distance(a: str, b: str) -> int:
-    """Levenshtein edit distance between two strings."""
-    a, b = str(a), str(b)
+    """Levenshtein edit distance — only called after pre-filtering."""
     if a == b: return 0
     if not a: return len(b)
     if not b: return len(a)
+    # Early exit: if lengths differ too much, skip full computation
+    if abs(len(a) - len(b)) > max(len(a), len(b)) * 0.5:
+        return max(len(a), len(b))
     prev = list(range(len(b) + 1))
     for i, ca in enumerate(a):
         curr = [i + 1]
         for j, cb in enumerate(b):
             curr.append(min(
-                prev[j + 1] + 1,   # delete
-                curr[j]    + 1,    # insert
-                prev[j] + (0 if ca == cb else 1)  # replace
+                prev[j + 1] + 1,
+                curr[j]     + 1,
+                prev[j] + (0 if ca == cb else 1)
             ))
         prev = curr
     return prev[len(b)]
 
 def similarity_pct(a: str, b: str) -> float:
-    """Similarity as a percentage (100 = identical)."""
-    dist = edit_distance(str(a), str(b))
+    dist    = edit_distance(str(a), str(b))
     max_len = max(len(str(a)), len(str(b)), 1)
     return round((1 - dist / max_len) * 100, 1)
 
+def _pre_filter(bin_code: str, candidates: list, min_similarity: float) -> list:
+    """
+    Fast pre-filter before running expensive edit distance.
+    Keeps only candidates likely to exceed min_similarity threshold.
+    Two quick checks:
+      1. Length difference — codes differing by >40% in length can't be similar enough
+      2. Common prefix — at least 1 char in common at start OR end
+    """
+    n   = len(bin_code)
+    out = []
+    for c in candidates:
+        cb = c["bin_code"]
+        m  = len(cb)
+        # Length gate — max edit distance grows with length difference
+        if abs(n - m) / max(n, m, 1) > (1 - min_similarity / 100) * 1.5:
+            continue
+        # Prefix/suffix gate — shares at least first or last character
+        if bin_code and cb and (bin_code[0] == cb[0] or bin_code[-1] == cb[-1]):
+            out.append(c)
+        # Also keep if lengths are identical (transposition likely)
+        elif n == m:
+            out.append(c)
+    return out
+
 def fuzzy_candidates(
     bin_code: str,
-    stock_bins: list,       # list of dicts with bin_code + metadata
+    stock_bins: list,
     top_n: int = 3,
     min_similarity: float = 60.0
 ) -> list:
     """
-    For a given bin_code that failed validation, find the closest
-    matches among bins currently in RECEIVED state.
-    Returns up to top_n candidates sorted by similarity descending.
+    Find closest matches for a bin code against a list of candidates.
+    Pre-filters by length and prefix before running edit distance.
+    Typically reduces comparisons from 6,000 → 50-200.
     """
+    bin_code = str(bin_code)
+    # Pre-filter — fast, no edit distance
+    filtered = _pre_filter(bin_code, stock_bins, min_similarity)
+    # Full edit distance only on filtered set
     scored = []
-    for s in stock_bins:
+    for s in filtered:
         sim = similarity_pct(bin_code, s["bin_code"])
         if sim >= min_similarity:
             scored.append({**s, "similarity": sim})
     scored.sort(key=lambda x: x["similarity"], reverse=True)
     return scored[:top_n]
+
+def get_stock_list(force_refresh: bool = False) -> list:
+    """
+    Fetch current stock bin list, cached in session state.
+    Reused across Produce page and Reconcile page — only one DB fetch per session.
+    """
+    if force_refresh or "cached_stock_list" not in st.session_state:
+        stock_df = fetch_all("v_current_stock")
+        st.session_state["cached_stock_list"] = (
+            stock_df[["bin_code","pcn","supplier","variety","days_in_stock"]]
+            .to_dict("records")
+            if not stock_df.empty else []
+        )
+    return st.session_state["cached_stock_list"]
+
+def get_pending_staged_list() -> list:
+    """
+    Fetch pending failed produce attempts, cached in session state.
+    Used for cross-referencing in Reconcile instead of full stock scan.
+    """
+    if "cached_staged_list" not in st.session_state:
+        try:
+            res = supabase.table("produce_staging")\
+                .select("bin_code, fuzzy_match, attempt_date, batch_no, fail_reason")\
+                .eq("status", "pending")\
+                .range(0, 5000)\
+                .execute()
+            st.session_state["cached_staged_list"] = res.data or []
+        except Exception:
+            st.session_state["cached_staged_list"] = []
+    return st.session_state["cached_staged_list"]
 
 PLOTLY_BASE = dict(
     paper_bgcolor="rgba(0,0,0,0)",
@@ -1200,22 +1260,14 @@ if menu == "Produce":
         with p4: metric_card("Not in Stock",  fmt_num(len(not_received)),  "⚠️ Review")
 
         # ── Auto-log failures to produce_staging ─────────────
-        # Do this regardless of whether operator approves fuzzy matches —
-        # we always want a record of what production attempted
         if not_received:
-            # Need stock_list for fuzzy scoring — fetch if not already fetched
-            if "stock_list" not in dir():
-                _stock_df  = fetch_all("v_current_stock")
-                _stock_list = _stock_df[["bin_code","pcn","supplier","variety","days_in_stock"]]\
-                              .to_dict("records") if not _stock_df.empty else []
-            else:
-                _stock_list = stock_list
+            _stock_list = get_stock_list()
             log_produce_failures(
-                not_received  = not_received,
-                states        = states,
-                stock_list    = _stock_list,
-                df            = df,
-                uploaded_by   = user_email
+                not_received = not_received,
+                states       = states,
+                stock_list   = _stock_list,
+                df           = df,
+                uploaded_by  = user_email
             )
 
         # ── Fuzzy match for failed bins ───────────────────────
@@ -1229,10 +1281,8 @@ if menu == "Produce":
                 "using the correct bin code."
             )
 
-            # Fetch all current stock for fuzzy search (bin_code + metadata)
-            stock_df = fetch_all("v_current_stock")
-            stock_list = stock_df[["bin_code","pcn","supplier","variety","days_in_stock"]]\
-                         .to_dict("records") if not stock_df.empty else []
+            # Fetch cached stock list for fuzzy search
+            stock_list = get_stock_list()
 
             # Session state to hold operator approvals
             if "fuzzy_approvals" not in st.session_state:
@@ -1863,7 +1913,8 @@ if menu == "Reconcile":
             crossref["rcv_weight"]    = pd.to_numeric(crossref["rcv_weight"],    errors="coerce")
             crossref["fuzzy_score"]   = pd.to_numeric(crossref["fuzzy_score"],   errors="coerce")
 
-            # Re-score similarity in Python (more accurate than DB rough score)
+            # Re-score similarity in Python only where both sides exist
+            # Only runs on matched pairs — not full stock scan
             def rescore(row):
                 if pd.notna(row.get("rcv_bin")) and pd.notna(row.get("prod_bin")):
                     return similarity_pct(str(row["rcv_bin"]), str(row["prod_bin"]))
@@ -1967,15 +2018,23 @@ if menu == "Reconcile":
 
             st.markdown("<br>", unsafe_allow_html=True)
 
-            stock_df   = fetch_all("v_current_stock")
-            stock_list = stock_df[["bin_code","pcn","supplier","variety"]]\
-                         .to_dict("records") if not stock_df.empty else []
+            # Match unmatched receives against PENDING STAGED produce attempts only
+            # Much faster and more meaningful than matching against all 6,000+ stock bins
+            staged_list = get_pending_staged_list()
+            # Convert staged list to fuzzy-matchable format
+            staged_for_match = [
+                {"bin_code": s["bin_code"], "attempt_date": s.get("attempt_date"),
+                 "batch_no": s.get("batch_no")}
+                for s in staged_list
+            ]
 
             def get_suggestion(bin_code):
-                others = [s for s in stock_list if s["bin_code"] != bin_code]
-                cands  = fuzzy_candidates(bin_code, others, top_n=1, min_similarity=70)
+                if not staged_for_match:
+                    return "—"
+                cands = fuzzy_candidates(bin_code, staged_for_match, top_n=1, min_similarity=70)
                 if cands:
-                    return f"{cands[0]['bin_code']} ({cands[0]['similarity']}%)"
+                    c = cands[0]
+                    return f"{c['bin_code']} ({c['similarity']}%)"
                 return "—"
 
             filt = filt.copy()
